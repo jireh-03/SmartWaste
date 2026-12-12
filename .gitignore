@@ -1,0 +1,34 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local databases and state
+state/
+*.db
+*.sqlite
+*.sqlite3
+
+# PlatformIO build files
+.pio/
+firmware/.pio/
+
+# Local datasets and temporary files
+dataset/
+*backup*
+*.before-live-backup
+app-broken-copy.js
+app-test.js
+
+# Local firmware configuration (may contain Wi-Fi credentials)
+firmware/include/config.h
+
+
+# Separate PSRAM test project
+firmware/psram_test/

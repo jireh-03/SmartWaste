@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 CLASSES = ("empty", "paper", "plastic")
-Image.MAX_IMAGE_PIXELS = 2_000_000
+Image.MAX_IMAGE_PIXELS = 10_000_000
 
 
 def features(image):

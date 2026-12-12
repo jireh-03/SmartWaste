@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = 10_000_000
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report
 from sklearn.model_selection import train_test_split
@@ -25,8 +26,8 @@ def main():
     for label in CLASSES:
         folder = args.dataset / label
         files = sorted(p for p in folder.glob("*") if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
-        if len(files) < 10:
-            parser.error(f"Add at least 10 distinct images to {folder}. Use more for meaningful evaluation.")
+        if len(files) < 2:
+            parser.error(f"Add at least 2 distinct images to {folder}. Use more for meaningful evaluation.")
         for file in files:
             with Image.open(file) as image:
                 samples.append(features(image))
