@@ -32,3 +32,9 @@ firmware/include/config.h
 
 # Separate PSRAM test project
 firmware/psram_test/
+
+
+# Local certificates and testing scripts
+*.pem
+test_supabase.py
+sortcycle_backup.sql

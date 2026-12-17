@@ -13,11 +13,8 @@
 #endif
 
 namespace {
-constexpr int SERVO_CHANNEL = 6;
-constexpr int PWM_BITS = 14;
 
 constexpr unsigned REPORT_MS = 3000;
-constexpr unsigned SCAN_MS = 1200;
 constexpr unsigned COMMAND_POLL_MS = 1500;
 constexpr unsigned WIFI_RETRY_MS = 12000;
 
@@ -28,8 +25,15 @@ struct Bin {
   float fullCm;
 };
 
-const Bin paper{PAPER_TRIG, PAPER_ECHO, PAPER_EMPTY_CM, PAPER_FULL_CM};
-const Bin plastic{PLASTIC_TRIG, PLASTIC_ECHO, PLASTIC_EMPTY_CM, PLASTIC_FULL_CM};
+const Bin paper{
+  PAPER_TRIG, PAPER_ECHO,
+  PAPER_EMPTY_CM, PAPER_FULL_CM
+};
+
+const Bin plastic{
+  PLASTIC_TRIG, PLASTIC_ECHO,
+  PLASTIC_EMPTY_CM, PLASTIC_FULL_CM
+};
 
 struct Reading {
   float distance;
@@ -39,29 +43,40 @@ struct Reading {
 
 bool cameraReady = false;
 bool sensorsReady = false;
-bool servoReady = false;
-bool automatic = false;
 bool captureRequested = false;
-bool armed = false;
 bool wifiWasConnected = false;
+bool captureCommandWasActive = false;
 
-int emptyFrames = 0;
-int itemFrames = 0;
-
-String previousLabel;
 String pendingReport;
 
 unsigned lastReport = 0;
-unsigned lastScan = 0;
 unsigned lastWiFiRetry = 0;
 unsigned lastCommandPoll = 0;
 
-bool claimPin(int pin, bool output, bool used[], bool optional = false) {
+// =====================================
+// GPIO VALIDATION
+// =====================================
+
+bool claimPin(
+  int pin,
+  bool output,
+  bool used[],
+  bool optional = false
+) {
   if (optional && pin == -1) return true;
 
-  if (pin < 0 || pin >= 49 || !GPIO_IS_VALID_GPIO(pin) || used[pin] ||
-      (output && !GPIO_IS_VALID_OUTPUT_GPIO(pin))) {
-    Serial.printf("Missing, invalid or conflicting GPIO %d. Check config.h.\n", pin);
+  if (
+    pin < 0 ||
+    pin >= 49 ||
+    !GPIO_IS_VALID_GPIO(pin) ||
+    used[pin] ||
+    (output && !GPIO_IS_VALID_OUTPUT_GPIO(pin))
+  ) {
+    Serial.printf(
+      "Missing, invalid or conflicting GPIO %d. Check config.h.\n",
+      pin
+    );
+
     return false;
   }
 
@@ -73,38 +88,65 @@ bool validPins() {
   bool used[49]{};
 
   if (ENABLE_CAMERA) {
-    const int outputs[] = {CAM_XCLK, CAM_SIOD, CAM_SIOC};
+
+    const int outputs[] = {
+      CAM_XCLK,
+      CAM_SIOD,
+      CAM_SIOC
+    };
 
     const int inputs[] = {
-      CAM_D0, CAM_D1, CAM_D2, CAM_D3, CAM_D4, CAM_D5,
-      CAM_D6, CAM_D7, CAM_VSYNC, CAM_HREF, CAM_PCLK
+      CAM_D0,
+      CAM_D1,
+      CAM_D2,
+      CAM_D3,
+      CAM_D4,
+      CAM_D5,
+      CAM_D6,
+      CAM_D7,
+      CAM_VSYNC,
+      CAM_HREF,
+      CAM_PCLK
     };
 
     for (int pin : outputs) {
-      if (!claimPin(pin, true, used)) return false;
+      if (!claimPin(pin, true, used)) {
+        return false;
+      }
     }
 
     for (int pin : inputs) {
-      if (!claimPin(pin, false, used)) return false;
+      if (!claimPin(pin, false, used)) {
+        return false;
+      }
     }
 
-    if (!claimPin(CAM_PWDN, true, used, true) ||
-        !claimPin(CAM_RESET, true, used, true)) {
+    if (
+      !claimPin(CAM_PWDN, true, used, true) ||
+      !claimPin(CAM_RESET, true, used, true)
+    ) {
       return false;
     }
   }
 
   if (ENABLE_SENSORS) {
-    if (!claimPin(paper.trigger, true, used) ||
-        !claimPin(paper.echo, false, used) ||
-        !claimPin(plastic.trigger, true, used) ||
-        !claimPin(plastic.echo, false, used)) {
+
+    if (
+      !claimPin(paper.trigger, true, used) ||
+      !claimPin(paper.echo, false, used) ||
+      !claimPin(plastic.trigger, true, used) ||
+      !claimPin(plastic.echo, false, used)
+    ) {
       return false;
     }
   }
 
-  return !ENABLE_SERVO || claimPin(SERVO_PIN, true, used);
+  return true;
 }
+
+// =====================================
+// CAMERA INITIALIZATION
+// =====================================
 
 bool startCamera() {
   camera_config_t config{};
@@ -132,7 +174,7 @@ bool startCamera() {
   config.pin_pwdn = CAM_PWDN;
   config.pin_reset = CAM_RESET;
 
-  // Keep 10 MHz: camera initialization succeeded at this setting.
+  // Previously successful camera clock setting.
   config.xclk_freq_hz = 10000000;
 
   config.pixel_format = PIXFORMAT_JPEG;
@@ -145,6 +187,7 @@ bool startCamera() {
   const esp_err_t status = esp_camera_init(&config);
 
   if (status != ESP_OK) {
+
     Serial.printf(
       "Camera initialization FAILED: %s (0x%x)\n",
       esp_err_to_name(status),
@@ -155,22 +198,21 @@ bool startCamera() {
   }
 
   Serial.println("Camera initialization SUCCESS!");
+
   return true;
 }
 
-void servoPulse(int microseconds) {
-  constexpr uint32_t periodUs = 20000;
-
-  ledcWrite(
-    SERVO_CHANNEL,
-    microseconds * (1UL << PWM_BITS) / periodUs
-  );
-}
+// =====================================
+// ULTRASONIC SENSOR READING
+// =====================================
 
 Reading sample(const Bin &bin) {
-  if (!sensorsReady ||
-      bin.emptyCm <= bin.fullCm ||
-      bin.fullCm < 2.0f) {
+
+  if (
+    !sensorsReady ||
+    bin.emptyCm <= bin.fullCm ||
+    bin.fullCm < 2.0f
+  ) {
     return {0, 0, false};
   }
 
@@ -178,6 +220,7 @@ Reading sample(const Bin &bin) {
   int valid = 0;
 
   for (int i = 0; i < 3; ++i) {
+
     digitalWrite(bin.trigger, LOW);
     delayMicroseconds(3);
 
@@ -186,17 +229,24 @@ Reading sample(const Bin &bin) {
 
     digitalWrite(bin.trigger, LOW);
 
-    const unsigned long echo = pulseIn(bin.echo, HIGH, 25000);
+    const unsigned long echo =
+      pulseIn(bin.echo, HIGH, 25000);
+
     const float cm = echo * 0.01715f;
 
-    if (echo &&
-        cm >= 2.0f &&
-        cm <= 400.0f &&
-        cm <= bin.emptyCm + 10.0f) {
+    if (
+      echo &&
+      cm >= 2.0f &&
+      cm <= 400.0f &&
+      cm <= bin.emptyCm + 10.0f
+    ) {
 
       int pos = valid++;
 
-      while (pos > 0 && readings[pos - 1] > cm) {
+      while (
+        pos > 0 &&
+        readings[pos - 1] > cm
+      ) {
         readings[pos] = readings[pos - 1];
         --pos;
       }
@@ -207,7 +257,9 @@ Reading sample(const Bin &bin) {
     delay(60);
   }
 
-  if (valid < 2) return {0, 0, false};
+  if (valid < 2) {
+    return {0, 0, false};
+  }
 
   const float cm =
     valid == 3
@@ -237,11 +289,14 @@ int post(
   size_t size,
   String &body
 ) {
+
   if (WiFi.status() != WL_CONNECTED) {
+
     Serial.printf(
       "POST skipped: Wi-Fi status=%d\n",
       WiFi.status()
     );
+
     return -1;
   }
 
@@ -251,10 +306,12 @@ int post(
   String url = String(SERVER_URL) + path;
 
   if (!http.begin(client, url)) {
+
     Serial.printf(
       "HTTP begin failed: %s\n",
       url.c_str()
     );
+
     return -1;
   }
 
@@ -262,6 +319,7 @@ int post(
   http.setTimeout(5000);
 
   http.addHeader("Content-Type", mime);
+
   http.addHeader(
     "Authorization",
     String("Bearer ") + DEVICE_TOKEN
@@ -274,6 +332,7 @@ int post(
   }
 
   if (code != 200) {
+
     Serial.printf(
       "%s -> %d (%s) %s\n",
       path,
@@ -281,7 +340,9 @@ int post(
       http.errorToString(code).c_str(),
       body.c_str()
     );
+
   } else {
+
     Serial.printf(
       "%s -> %d %s\n",
       path,
@@ -296,10 +357,11 @@ int post(
 }
 
 // =====================================
-// GET SCANNING COMMAND FROM SERVER
+// GET ONE-TIME CAPTURE COMMAND
 // =====================================
 
 void pollCommand() {
+
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
@@ -307,10 +369,15 @@ void pollCommand() {
   WiFiClient client;
   HTTPClient http;
 
-  String url = String(SERVER_URL) + "/api/device/command";
+  String url =
+    String(SERVER_URL) + "/api/device/command";
 
   if (!http.begin(client, url)) {
-    Serial.println("Command request: HTTP begin failed.");
+
+    Serial.println(
+      "Command request: HTTP begin failed."
+    );
+
     return;
   }
 
@@ -325,6 +392,7 @@ void pollCommand() {
   const int code = http.GET();
 
   if (code != 200) {
+
     Serial.printf(
       "Command request failed: HTTP %d (%s)\n",
       code,
@@ -336,55 +404,59 @@ void pollCommand() {
   }
 
   String response = http.getString();
+
   http.end();
 
   JsonDocument command;
 
   if (deserializeJson(command, response)) {
-    Serial.println("Could not parse server command.");
-    return;
-  }
-
-  if (!command["automatic"].is<bool>()) {
-    Serial.println("Invalid scanning command received.");
-    return;
-  }
-
-  const bool requested = command["automatic"].as<bool>();
-
-   if (requested != automatic) {
-    automatic = requested;
-
-    // Reset detection when scanning changes.
-    armed = false;
-    itemFrames = 0;
-    emptyFrames = 0;
-    previousLabel = "";
-
-    lastScan = 0;
 
     Serial.println(
-      automatic
-        ? "SERVER COMMAND: AUTOMATIC SCANNING ON"
-        : "SERVER COMMAND: AUTOMATIC SCANNING OFF"
+      "Could not parse server command."
     );
+
+    return;
   }
 
-  // Check for a one-time capture request from the dashboard.
-  if (command["capture_once"].is<bool>() &&
-      command["capture_once"].as<bool>()) {
+  // Only use the dashboard's one-time capture command.
+  // Automatic scanning is intentionally disabled.
+
+  const bool requested =
+    command["capture_once"].is<bool>() &&
+    command["capture_once"].as<bool>();
+
+  // Detect a new request instead of repeatedly capturing
+  // while the server returns the same true value.
+  if (requested && !captureCommandWasActive) {
 
     captureRequested = true;
 
-    Serial.println("SERVER COMMAND: ONE-TIME CAPTURE REQUESTED");
+    Serial.println(
+      "DASHBOARD COMMAND: ONE-TIME CAPTURE REQUESTED"
+    );
   }
+
+  captureCommandWasActive = requested;
 }
 
-void writeReading(JsonObject dest, const Reading &reading) {
+// =====================================
+// BUILD SENSOR REPORT
+// =====================================
+
+void writeReading(
+  JsonObject dest,
+  const Reading &reading
+) {
+
   if (reading.valid) {
+
     dest["fill"] = reading.fill;
-    dest["distance_cm"] = roundf(reading.distance * 10) / 10;
+
+    dest["distance_cm"] =
+      roundf(reading.distance * 10) / 10;
+
   } else {
+
     dest["fill"] = nullptr;
     dest["distance_cm"] = nullptr;
   }
@@ -396,13 +468,20 @@ void queueReport(
   const String &id = "",
   const char *outcome = nullptr
 ) {
+
   JsonDocument report;
 
   report["device_id"] = DEVICE_ID;
-  report["camera"] = cameraReady ? "Ready" : "Unavailable";
-  report["gate"] = servoReady ? "Standby" : "Disabled";
 
-  JsonObject bins = report["bins"].to<JsonObject>();
+  report["camera"] =
+    cameraReady ? "Ready" : "Unavailable";
+
+  // No physical sorting gate is installed.
+  // Retained for compatibility with the previous report shape.
+  report["gate"] = "Disabled";
+
+  JsonObject bins =
+    report["bins"].to<JsonObject>();
 
   writeReading(
     bins["paper"].to<JsonObject>(),
@@ -415,85 +494,74 @@ void queueReport(
   );
 
   if (id.length() && outcome) {
+
     report["result_id"] = id;
     report["outcome"] = outcome;
   }
 
   pendingReport = "";
+
   serializeJson(report, pendingReport);
 }
 
+// =====================================
+// SEND SENSOR REPORT
+// =====================================
+
 void flushReport() {
-  if (!pendingReport.length()) return;
+
+  if (!pendingReport.length()) {
+    return;
+  }
 
   String response;
 
   const int code = post(
     "/api/device/report",
     "application/json",
+
     reinterpret_cast<uint8_t *>(
       const_cast<char *>(pendingReport.c_str())
     ),
+
     pendingReport.length(),
     response
   );
 
-  if (code == 200 || code == 400) {
-    if (code == 400) {
-      Serial.println(
-        "Backend rejected the report. Review its error before continuing."
-      );
-    }
+  if (code == 200) {
+
+    pendingReport = "";
+
+  } else if (code == 400) {
+
+    Serial.println(
+      "Backend rejected the report. Review its error."
+    );
 
     pendingReport = "";
   }
 }
 
-bool readyForItem(const String &label, float confidence) {
-  if (label == "empty" && confidence >= EMPTY_CONFIDENCE) {
-    itemFrames = 0;
+// =====================================
+// DASHBOARD-REQUESTED IMAGE CAPTURE
+// =====================================
 
-    if (emptyFrames < 2) {
-      ++emptyFrames;
-    }
+void captureAndClassify() {
 
-    if (emptyFrames >= 2) {
-      armed = true;
-    }
+  if (
+    !cameraReady ||
+    WiFi.status() != WL_CONNECTED ||
+    pendingReport.length()
+  ) {
 
-    return false;
-  }
+    Serial.println(
+      "Capture skipped: camera, Wi-Fi or pending report unavailable."
+    );
 
-  emptyFrames = 0;
-
-  if (!armed ||
-      label == "empty" ||
-      confidence < ITEM_CONFIDENCE) {
-    itemFrames = 0;
-    return false;
-  }
-
-  if (label != previousLabel) {
-    previousLabel = label;
-    itemFrames = 0;
-  }
-
-  if (++itemFrames < 2) {
-    return false;
-  }
-
-  itemFrames = 0;
-  armed = false;
-
-  return true;
-}
-
-void captureAndSort(bool manual) {
-  if (!cameraReady ||
-      WiFi.status() != WL_CONNECTED ||
-      pendingReport.length()) {
     return;
   }
+
+  Serial.println("Capturing image...");
 
   // Discard a potentially old camera frame.
   if (camera_fb_t *queued = esp_camera_fb_get()) {
@@ -503,11 +571,16 @@ void captureAndSort(bool manual) {
   camera_fb_t *frame = esp_camera_fb_get();
 
   if (!frame) {
+
     Serial.println("Capture failed.");
+
     return;
   }
 
-  Serial.printf("Captured JPEG size: %u bytes\n", frame->len);
+  Serial.printf(
+    "Captured JPEG size: %u bytes\n",
+    frame->len
+  );
 
   String response;
 
@@ -522,22 +595,33 @@ void captureAndSort(bool manual) {
   esp_camera_fb_return(frame);
 
   if (code != 200) {
-    emptyFrames = itemFrames = 0;
-    armed = false;
+
+    Serial.println(
+      "Image classification request failed."
+    );
+
     return;
   }
 
   JsonDocument decision;
 
   if (deserializeJson(decision, response)) {
-    Serial.println("Could not parse classification response.");
+
+    Serial.println(
+      "Could not parse classification response."
+    );
+
     return;
   }
 
-  const String label = decision["label"] | "";
-  const String id = decision["id"] | "";
+  const String label =
+    decision["label"] | "";
+
+  const String id =
+    decision["id"] | "";
 
   if (label == "untrained" && id.length()) {
+
     Serial.printf(
       "Image collected: %s/frames/latest.jpg?id=%s\n",
       SERVER_URL,
@@ -547,15 +631,23 @@ void captureAndSort(bool manual) {
     return;
   }
 
-  const float confidence = decision["confidence"] | -1.0f;
+  const float confidence =
+    decision["confidence"] | -1.0f;
 
-  if ((label != "empty" &&
-       label != "paper" &&
-       label != "plastic") ||
-      !id.length() ||
-      !isfinite(confidence) ||
-      confidence < 0 ||
-      confidence > 1) {
+  if (
+    (label != "empty" &&
+     label != "paper" &&
+     label != "plastic") ||
+    !id.length() ||
+    !isfinite(confidence) ||
+    confidence < 0 ||
+    confidence > 1
+  ) {
+
+    Serial.println(
+      "Invalid classification response."
+    );
+
     return;
   }
 
@@ -565,50 +657,50 @@ void captureAndSort(bool manual) {
     confidence * 100
   );
 
-  if (!manual && !readyForItem(label, confidence)) {
-    return;
-  }
-
-  if (manual) {
-    armed = false;
-    itemFrames = emptyFrames = 0;
-  }
+  // No object sorting or physical movement occurs.
+  // The camera only classifies the captured image.
 
   if (label == "empty") {
+
+    Serial.println(
+      "No paper or plastic detected."
+    );
+
     return;
   }
 
+  // Read both bins after classification.
   const Reading paperReading = sample(paper);
   const Reading plasticReading = sample(plastic);
 
   const Reading &target =
-    label == "paper" ? paperReading : plasticReading;
+    label == "paper"
+      ? paperReading
+      : plasticReading;
 
   const char *outcome;
 
   if (confidence < ITEM_CONFIDENCE) {
+
     outcome = "low_confidence";
+
   } else if (!target.valid) {
+
     outcome = "invalid_distance";
+
   } else if (target.fill >= FULL_PERCENT) {
+
     outcome = "full";
-  } else if (!servoReady) {
-    outcome = "disabled";
+
   } else {
-    servoPulse(
-      label == "paper"
-        ? SERVO_PAPER_US
-        : SERVO_PLASTIC_US
-    );
 
-    delay(SORT_HOLD_MS);
-
-    servoPulse(SERVO_NEUTRAL_US);
-
-    outcome = "actuated";
+    outcome = "classified";
   }
 
-  Serial.printf("Sorting outcome: %s\n", outcome);
+  Serial.printf(
+    "Classification outcome: %s\n",
+    outcome
+  );
 
   queueReport(
     paperReading,
@@ -624,16 +716,33 @@ void captureAndSort(bool manual) {
 
 }  // namespace
 
+// =====================================
+// SETUP
+// =====================================
+
 void setup() {
+
   Serial.begin(115200);
 
   Serial.println();
-  Serial.println("================================");
-  Serial.println("       SORTCYCLE STARTING       ");
-  Serial.println("================================");
+
+  Serial.println(
+    "================================"
+  );
+
+  Serial.println(
+    "       SMARTWASTE STARTING      "
+  );
+
+  Serial.println(
+    "================================"
+  );
 
   if (validPins()) {
+
+    // Initialize both ultrasonic sensors.
     if (ENABLE_SENSORS) {
+
       pinMode(PAPER_TRIG, OUTPUT);
       pinMode(PAPER_ECHO, INPUT);
 
@@ -645,27 +754,26 @@ void setup() {
 
       sensorsReady = true;
 
-      Serial.println("Ultrasonic sensors initialized.");
+      Serial.println(
+        "Paper ultrasonic sensor initialized."
+      );
+
+      Serial.println(
+        "Plastic ultrasonic sensor initialized."
+      );
     }
 
+    // Initialize camera.
     if (ENABLE_CAMERA) {
+
       cameraReady = startCamera();
     }
 
-    if (ENABLE_SERVO &&
-    sensorsReady &&
-    cameraReady &&
-    ledcSetup(SERVO_CHANNEL, 50, PWM_BITS) > 0) {
-
-    ledcAttachPin(SERVO_PIN, SERVO_CHANNEL);
-    servoPulse(SERVO_NEUTRAL_US);
-
-    servoReady = true;
-
-    Serial.println("Servo initialized.");
-}
   } else {
-    Serial.println("GPIO validation failed. Check config.h.");
+
+    Serial.println(
+      "GPIO validation failed. Check config.h."
+    );
   }
 
   // =====================================
@@ -677,7 +785,11 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  WiFi.begin(
+    WIFI_SSID,
+    WIFI_PASSWORD
+  );
 
   Serial.print("Waiting for connection");
 
@@ -687,6 +799,7 @@ void setup() {
     WiFi.status() != WL_CONNECTED &&
     millis() - startAttempt < 15000
   ) {
+
     Serial.print(".");
     delay(500);
   }
@@ -694,30 +807,57 @@ void setup() {
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("==============================");
+
+    Serial.println(
+      "=============================="
+    );
+
     Serial.println("Wi-Fi CONNECTED!");
+
     Serial.print("ESP32 IP Address: ");
     Serial.println(WiFi.localIP());
-    Serial.println("==============================");
-  } else {
-    Serial.println("==============================");
-    Serial.println("WI-FI CONNECTION FAILED!");
-    Serial.printf(
-      "Wi-Fi status code: %d\n",
-      WiFi.status()
+
+    Serial.println(
+      "=============================="
     );
-    Serial.println("Will retry automatically.");
-    Serial.println("==============================");
+
+  } else {
+
+    Serial.println(
+      "Wi-Fi connection failed!"
+    );
+
+    Serial.println(
+      "Will retry automatically."
+    );
   }
 
   Serial.println();
-  Serial.println("SortCycle ready.");
-  Serial.println("Scanning state will be received from the server.");
-  Serial.println("Commands:");
-  Serial.println("  c = Capture once manually");
+  Serial.println("SmartWaste ready.");
+
+  Serial.println(
+    "Camera operates only when requested by dashboard."
+  );
+
+  Serial.println(
+    "Automatic camera scanning: DISABLED."
+  );
+
+  Serial.println(
+    "Ultrasonic monitoring: ENABLED when configured."
+  );
+
+  Serial.println(
+    "Use the dashboard Capture Image button."
+  );
 }
 
+// =====================================
+// MAIN LOOP
+// =====================================
+
 void loop() {
+
   const unsigned tick = millis();
 
   // =====================================
@@ -727,22 +867,29 @@ void loop() {
   if (WiFi.status() != WL_CONNECTED) {
 
     if (wifiWasConnected) {
-      Serial.println("Wi-Fi disconnected. Waiting for reconnection.");
+
+      Serial.println(
+        "Wi-Fi disconnected. Waiting for reconnection."
+      );
 
       wifiWasConnected = false;
-      automatic = false;
-      armed = false;
-      itemFrames = emptyFrames = 0;
+      captureRequested = false;
+      captureCommandWasActive = false;
     }
 
     if (tick - lastWiFiRetry >= WIFI_RETRY_MS) {
+
       lastWiFiRetry = tick;
 
-      Serial.println("Attempting Wi-Fi reconnection...");
+      Serial.println(
+        "Attempting Wi-Fi reconnection..."
+      );
+
       WiFi.reconnect();
     }
 
     delay(20);
+
     return;
   }
 
@@ -751,81 +898,88 @@ void loop() {
   // =====================================
 
   if (!wifiWasConnected) {
+
     wifiWasConnected = true;
 
-    automatic = false;
-    armed = false;
-    itemFrames = emptyFrames = 0;
-
-    lastScan = 0;
     lastReport = 0;
     lastCommandPoll = 0;
 
-    Serial.println("==============================");
+    captureCommandWasActive = false;
+
+    Serial.println(
+      "=============================="
+    );
+
     Serial.println("WI-FI CONNECTED!");
+
     Serial.print("ESP32 IP: ");
     Serial.println(WiFi.localIP());
-    Serial.println("Waiting for server scanning command...");
-    Serial.println("==============================");
+
+    Serial.println(
+      "Waiting for dashboard capture command..."
+    );
+
+    Serial.println(
+      "=============================="
+    );
   }
 
   // =====================================
-  // RECEIVE REMOTE SCANNING COMMAND
+  // CHECK DASHBOARD COMMAND
   // =====================================
 
-  if (tick - lastCommandPoll >= COMMAND_POLL_MS) {
+  if (
+    tick - lastCommandPoll >= COMMAND_POLL_MS
+  ) {
+
     lastCommandPoll = tick;
+
     pollCommand();
   }
 
   // =====================================
-  // SEND TELEMETRY REPORTS
+  // CONTINUOUS SENSOR TELEMETRY
   // =====================================
 
-  if (tick - lastReport >= REPORT_MS) {
+  if (
+    tick - lastReport >= REPORT_MS
+  ) {
+
     lastReport = tick;
 
     if (!pendingReport.length()) {
-      const Reading paperReading = sample(paper);
-      const Reading plasticReading = sample(plastic);
 
-      queueReport(paperReading, plasticReading);
+      const Reading paperReading =
+        sample(paper);
+
+      const Reading plasticReading =
+        sample(plastic);
+
+      queueReport(
+        paperReading,
+        plasticReading
+      );
     }
 
     flushReport();
   }
-// =====================================
-// DASHBOARD ONE-TIME CAPTURE
-// =====================================
 
-if (captureRequested) {
-  captureRequested = false;
-
-  Serial.println("Dashboard requested one-time capture.");
-
-  captureAndSort(true);
-}
   // =====================================
-  // MANUAL SERIAL CAPTURE
+  // DASHBOARD ONE-TIME IMAGE CAPTURE
   // =====================================
 
-  if (Serial.available()) {
-    const int cmd = Serial.read();
+  if (captureRequested) {
 
-    if (cmd == 'c') {
-      Serial.println("Manual camera capture.");
-      captureAndSort(true);
-    }
+    captureRequested = false;
+
+    Serial.println(
+      "Dashboard requested one-time capture."
+    );
+
+    captureAndClassify();
   }
 
-  // =====================================
-  // AUTOMATIC CAMERA SCANNING
-  // =====================================
-
-  if (automatic && tick - lastScan >= SCAN_MS) {
-    lastScan = tick;
-    captureAndSort(false);
-  }
+  // No automatic camera scanning here.
 
   delay(10);
 }

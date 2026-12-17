@@ -1,12 +1,11 @@
 
-"""Local SortCycle dashboard and single-station MySQL API."""
+"""SortCycle backend: ESP32 camera classification and two-bin monitoring."""
 
 import argparse
 import hmac
 import json
 import os
 import secrets
-import mysql.connector
 
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,23 +14,36 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
+import psycopg
+from psycopg.rows import tuple_row
 from dotenv import load_dotenv
 from PIL import Image
 
 from classifier import Model
 
+
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
 DATASET_DIR = ROOT / "dataset"
+
 MATERIALS = ("paper", "plastic")
 
+MAX_IMAGE_BYTES = 524288
+MAX_IMAGE_PIXELS = 2_000_000
+
+MIN_CLASSIFICATION_CONFIDENCE = 0.80
+
 OUTCOMES = {
-    "actuated": "Gate actuated",
-    "full": "Held · bin full",
-    "invalid_distance": "Held · sensor unavailable",
-    "low_confidence": "Held · low confidence",
-    "disabled": "Held · gate disabled",
+    "classified": "Successfully classified",
+    "full": "Classification blocked · bin full",
+    "invalid_distance": "Sensor reading unavailable",
+    "low_confidence": "Low classification confidence",
+}
+
+LEGACY_OUTCOMES = {
+    "actuated": "Previously sorted",
+    "disabled": "Previously disabled",
 }
 
 ASSETS = {
@@ -48,7 +60,10 @@ def now():
 
 
 def number(value, low, high):
-    return type(value) in (int, float) and low <= value <= high
+    return (
+        type(value) in (int, float)
+        and low <= value <= high
+    )
 
 
 def bins_from(value):
@@ -81,10 +96,10 @@ def bins_from(value):
 
 
 class Station:
+
     def __init__(self, state, model_path, device_id, threshold):
         state.mkdir(parents=True, exist_ok=True)
 
-        # Device authentication token.
         token_path = state / ".device-token"
         self.token = os.environ.get("SORTCYCLE_DEVICE_TOKEN")
 
@@ -93,6 +108,7 @@ class Station:
                 self.token = token_path.read_text(
                     encoding="ascii"
                 ).strip()
+
             except FileNotFoundError:
                 self.token = secrets.token_urlsafe(24)
 
@@ -109,25 +125,16 @@ class Station:
 
         if len(self.token) < 16 or not self.token.isascii():
             raise ValueError(
-                "The device token must contain at least "
-                "16 ASCII characters."
+                "Device token must contain at least 16 ASCII characters."
             )
 
-        # MySQL connection settings.
-        self.db_config = {
-            "host": os.getenv("DB_HOST", "127.0.0.1"),
-            "port": int(os.getenv("DB_PORT", "3306")),
-            "database": os.getenv("DB_NAME", "sortcycle_db"),
-            "user": os.getenv("DB_USER", "root"),
-            "password": os.getenv("DB_PASSWORD", ""),
-            "connection_timeout": 5,
-            "charset": "utf8mb4",
-            "use_unicode": True,
-        }
+        self.database_url = os.getenv("DATABASE_URL")
 
-        self.initialize_database()
+        if not self.database_url:
+            raise ValueError(
+                "DATABASE_URL is missing from your .env file."
+            )
 
-        self.model = Model(model_path) if model_path.is_file() else None
         self.device = device_id
         self.threshold = threshold
 
@@ -136,140 +143,169 @@ class Station:
         self.snapshot = None
         self.alerts = []
         self.full_bins = set()
-
-        # Remote scanning and one-time capture controls.
-        # Automatic scanning is disabled by default.
-        self.scan_enabled = False
         self.capture_requested = False
 
+        self.model = (
+            Model(model_path)
+            if model_path.is_file()
+            else None
+        )
+
+        self.initialize_database()
+
     def connect_db(self):
-        """Create a new MySQL connection."""
-        return mysql.connector.connect(**self.db_config)
+        return psycopg.connect(
+            self.database_url,
+            sslmode="require",
+            connect_timeout=10,
+            row_factory=tuple_row,
+        )
 
     def initialize_database(self):
-        """Create required tables and correct older table definitions."""
+        """Create missing tables without deleting existing records."""
+
         db = self.connect_db()
 
         try:
-            cursor = db.cursor()
+            with db.cursor() as cursor:
 
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS sorting (
-                    id VARCHAR(64) PRIMARY KEY,
-                    device VARCHAR(100) NOT NULL,
-                    label VARCHAR(32) NOT NULL,
-                    confidence DOUBLE NULL,
-                    outcome VARCHAR(40) NOT NULL,
-                    `at` VARCHAR(40) NOT NULL,
-                    INDEX idx_sorting_at (`at`),
-                    INDEX idx_sorting_device (device)
-                ) ENGINE=InnoDB
-                  DEFAULT CHARSET=utf8mb4
-                  COLLATE=utf8mb4_unicode_ci
-            """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS public.sorting (
+                        id TEXT PRIMARY KEY,
+                        device TEXT NOT NULL,
+                        label TEXT NOT NULL,
+                        confidence DOUBLE PRECISION,
+                        outcome TEXT NOT NULL,
+                        created_at TIMESTAMPTZ DEFAULT NOW()
+                    )
+                """)
 
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS training_images (
-                    id VARCHAR(64) PRIMARY KEY,
-                    device VARCHAR(100) NOT NULL,
-                    label VARCHAR(32) NULL,
-                    image_path VARCHAR(500) NOT NULL,
-                    `at` VARCHAR(40) NOT NULL,
-                    INDEX idx_training_at (`at`),
-                    INDEX idx_training_device (device)
-                ) ENGINE=InnoDB
-                  DEFAULT CHARSET=utf8mb4
-                  COLLATE=utf8mb4_unicode_ci
-            """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS public.training_images (
+                        id TEXT PRIMARY KEY,
+                        device TEXT NOT NULL,
+                        label TEXT,
+                        image_path TEXT NOT NULL,
+                        created_at TIMESTAMPTZ DEFAULT NOW()
+                    )
+                """)
 
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS telemetry (
-                    id VARCHAR(64) PRIMARY KEY,
-                    device VARCHAR(100) NOT NULL,
-                    paper_distance_cm DOUBLE NULL,
-                    paper_fill DOUBLE NULL,
-                    plastic_distance_cm DOUBLE NULL,
-                    plastic_fill DOUBLE NULL,
-                    `at` VARCHAR(40) NOT NULL,
-                    INDEX idx_telemetry_at (`at`),
-                    INDEX idx_telemetry_device (device)
-                ) ENGINE=InnoDB
-                  DEFAULT CHARSET=utf8mb4
-                  COLLATE=utf8mb4_unicode_ci
-            """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS public.telemetry (
+                        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        device_id TEXT NOT NULL,
+                        paper_distance_cm DOUBLE PRECISION,
+                        plastic_distance_cm DOUBLE PRECISION,
+                        paper_fill_percent DOUBLE PRECISION,
+                        plastic_fill_percent DOUBLE PRECISION,
+                        device_status TEXT DEFAULT 'online',
+                        created_at TIMESTAMPTZ DEFAULT NOW()
+                    )
+                """)
 
-            cursor.execute("""
-                ALTER TABLE training_images
-                MODIFY label VARCHAR(32) NULL
-            """)
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_sorting_created_at
+                    ON public.sorting (created_at DESC)
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_sorting_device
+                    ON public.sorting (device)
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_training_created_at
+                    ON public.training_images (created_at DESC)
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_training_device
+                    ON public.training_images (device)
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_telemetry_created_at
+                    ON public.telemetry (created_at DESC)
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_telemetry_device
+                    ON public.telemetry (device_id)
+                """)
 
             db.commit()
-            cursor.close()
 
         except Exception:
             db.rollback()
             raise
+
         finally:
             db.close()
 
         print(
-            f"MySQL connected: "
-            f"{self.db_config['database']}@"
-            f"{self.db_config['host']}",
+            "Supabase PostgreSQL connected successfully.",
             flush=True,
         )
+
     def request_capture(self):
-        """Queue one camera capture request for the ESP32."""
         with self.lock:
             self.capture_requested = True
 
-        return {"ok": True, "message": "Capture request queued."}
-
-    def set_scanning(self, enabled):
-        """Update the desired automatic scanning state."""
-        if type(enabled) is not bool:
-            raise ValueError("Scanning state must be true or false.")
-
-        with self.lock:
-            self.scan_enabled = enabled
-
-        return self.command()
+        return {
+            "ok": True,
+            "message": "Capture request queued.",
+        }
 
     def command(self, consume_capture=False):
-        """Return commands for the ESP32."""
         with self.lock:
             capture = self.capture_requested
+
             if consume_capture:
                 self.capture_requested = False
 
             return {
                 "ok": True,
-                "automatic": self.scan_enabled,
                 "capture_once": capture,
             }
+
     def classify(self, image):
-        # Validate uploaded JPEG.
-        with Image.open(BytesIO(image)) as capture:
-            if (
-                capture.format != "JPEG"
-                or capture.width * capture.height > Image.MAX_IMAGE_PIXELS
-            ):
-                raise ValueError(
-                    "Expected a JPEG frame of at most 2 megapixels."
-                )
+        """Validate, classify, and save one camera image."""
 
-            capture.load()
+        if not image or len(image) > MAX_IMAGE_BYTES:
+            raise ValueError("Invalid image size.")
 
-        # Preserve model prediction behavior.
+        try:
+            with Image.open(BytesIO(image)) as capture:
+
+                if capture.format != "JPEG":
+                    raise ValueError("Expected a JPEG image.")
+
+                if capture.width * capture.height > MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        "Image must not exceed 2 megapixels."
+                    )
+
+                capture.load()
+
+        except Image.DecompressionBombError:
+            raise ValueError("Image dimensions are too large.")
+
         if self.model:
-            label, confidence = self.model.predict(image)
+            predicted_label, confidence = self.model.predict(image)
         else:
-            label, confidence = "untrained", None
+            predicted_label, confidence = "untrained", None
+
+        accepted = (
+            predicted_label in MATERIALS
+            and confidence is not None
+            and confidence >= MIN_CLASSIFICATION_CONFIDENCE
+        )
+
+        display_label = predicted_label if accepted else "uncertain"
 
         image_id = secrets.token_hex(12)
         stamp = now()
 
-        # Save the camera image.
         image_dir = DATASET_DIR / "unlabeled"
         image_dir.mkdir(parents=True, exist_ok=True)
 
@@ -280,28 +316,22 @@ class Station:
             temporary_path.write_bytes(image)
             temporary_path.replace(image_path)
 
-            db = self.connect_db()
-
-            try:
-                cursor = db.cursor()
-                cursor.execute(
-                    """
-                    INSERT INTO training_images
-                    (id, device, label, image_path, `at`)
-                    VALUES (%s, %s, %s, %s, %s)
-                    """,
-                    (
-                        image_id,
-                        self.device,
-                        None,
-                        str(image_path.relative_to(ROOT)),
-                        stamp,
-                    ),
-                )
-                db.commit()
-                cursor.close()
-            finally:
-                db.close()
+            with self.connect_db() as db:
+                with db.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO public.training_images
+                        (id, device, label, image_path, created_at)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (
+                            image_id,
+                            self.device,
+                            None,
+                            str(image_path.relative_to(ROOT)),
+                            stamp,
+                        ),
+                    )
 
         except Exception:
             image_path.unlink(missing_ok=True)
@@ -310,163 +340,184 @@ class Station:
 
         frame = {
             "id": image_id,
-            "label": label,
+            "label": display_label,
+            "predicted_label": predicted_label,
             "confidence": confidence,
+            "accepted": accepted,
             "at": stamp,
         }
 
         with self.lock:
             self.frame = (frame, image)
 
-        return frame
+        return {
+            "id": image_id,
+            "label": display_label,
+            "confidence": confidence,
+            "accepted": accepted,
+            "minimum_confidence": MIN_CLASSIFICATION_CONFIDENCE,
+            "at": stamp,
+        }
 
     def report(self, body):
+        """Save sensor telemetry and classification results."""
+
         if body.get("device_id") != self.device:
-            raise ValueError(f"Expected device_id {self.device}.")
+            raise ValueError(
+                f"Expected device_id {self.device}."
+            )
 
         bins = bins_from(body.get("bins"))
         camera = body.get("camera")
-        gate = body.get("gate")
 
-        if camera not in ("Ready", "Unavailable") or gate not in (
-            "Standby",
-            "Disabled",
-        ):
-            raise ValueError("Invalid component status.")
+        if camera not in ("Ready", "Unavailable"):
+            raise ValueError("Invalid camera status.")
 
         event_id = body.get("result_id")
         outcome = body.get("outcome")
         stamp = now()
 
         with self.lock:
-            db = self.connect_db()
+            with self.connect_db() as db:
+                with db.cursor() as cursor:
 
-            try:
-                cursor = db.cursor()
+                    if event_id is not None:
 
-                if event_id is not None:
-                    if (
-                        not isinstance(event_id, str)
-                        or not isinstance(outcome, str)
-                        or outcome not in OUTCOMES
-                    ):
-                        raise ValueError("Invalid sorting report.")
+                        if (
+                            not isinstance(event_id, str)
+                            or len(event_id) != 24
+                            or any(
+                                c not in "0123456789abcdef"
+                                for c in event_id
+                            )
+                            or not isinstance(outcome, str)
+                            or outcome not in OUTCOMES
+                        ):
+                            raise ValueError(
+                                "Invalid classification report."
+                            )
 
-                    cursor.execute(
-                        """
-                        SELECT outcome
-                        FROM sorting
-                        WHERE id=%s AND device=%s
-                        """,
-                        (event_id, self.device),
-                    )
-
-                    existing = cursor.fetchone()
-
-                    if existing and existing[0] != outcome:
-                        raise ValueError(
-                            "Sorting outcome already recorded."
-                        )
-
-                    if not existing:
                         frame = self.frame[0] if self.frame else {}
 
                         if (
                             frame.get("id") != event_id
-                            or frame.get("label") not in MATERIALS
+                            or frame.get("predicted_label") not in MATERIALS
                         ):
                             raise ValueError(
-                                "Unknown material result. "
-                                "Capture a new frame."
+                                "Unknown material result. Capture a new frame."
                             )
+
+                        confidence = frame.get("confidence")
+
+                        if (
+                            confidence is None
+                            or confidence < MIN_CLASSIFICATION_CONFIDENCE
+                        ):
+                            outcome = "low_confidence"
 
                         cursor.execute(
                             """
-                            INSERT INTO sorting
-                            (id, device, label, confidence, outcome, `at`)
-                            VALUES (%s, %s, %s, %s, %s, %s)
+                            SELECT outcome
+                            FROM public.sorting
+                            WHERE id=%s AND device=%s
                             """,
-                            (
-                                event_id,
-                                self.device,
-                                frame["label"],
-                                frame["confidence"],
-                                outcome,
-                                stamp,
-                            ),
+                            (event_id, self.device),
                         )
 
-                # Save ultrasonic telemetry.
-                cursor.execute(
-                    """
-                    INSERT INTO telemetry (
-                        id, device,
-                        paper_distance_cm, paper_fill,
-                        plastic_distance_cm, plastic_fill,
-                        `at`
+                        existing = cursor.fetchone()
+
+                        if existing and existing[0] != outcome:
+                            raise ValueError(
+                                "Classification outcome already recorded."
+                            )
+
+                        if not existing:
+                            cursor.execute(
+                                """
+                                INSERT INTO public.sorting
+                                (id, device, label, confidence,
+                                 outcome, created_at)
+                                VALUES (%s, %s, %s, %s, %s, %s)
+                                """,
+                                (
+                                    event_id,
+                                    self.device,
+                                    frame["predicted_label"],
+                                    confidence,
+                                    outcome,
+                                    stamp,
+                                ),
+                            )
+
+                    cursor.execute(
+                        """
+                        INSERT INTO public.telemetry (
+                            device_id,
+                            paper_distance_cm,
+                            plastic_distance_cm,
+                            paper_fill_percent,
+                            plastic_fill_percent,
+                            device_status,
+                            created_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            self.device,
+                            bins["paper"]["distance_cm"],
+                            bins["plastic"]["distance_cm"],
+                            bins["paper"]["fill"],
+                            bins["plastic"]["fill"],
+                            "online",
+                            stamp,
+                        ),
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        secrets.token_hex(12),
-                        self.device,
-                        bins["paper"]["distance_cm"],
-                        bins["paper"]["fill"],
-                        bins["plastic"]["distance_cm"],
-                        bins["plastic"]["fill"],
-                        stamp,
-                    ),
-                )
 
-                # Count successful sorting events.
-                counts = dict.fromkeys(MATERIALS, 0)
+                    counts = dict.fromkeys(MATERIALS, 0)
 
-                cursor.execute(
-                    """
-                    SELECT label, COUNT(*)
-                    FROM sorting
-                    WHERE device=%s AND outcome='actuated'
-                    GROUP BY label
-                    """,
-                    (self.device,),
-                )
-
-                counts.update(dict(cursor.fetchall()))
-
-                # Retrieve latest activity.
-                cursor.execute(
-                    """
-                    SELECT label, confidence, outcome, `at`
-                    FROM sorting
-                    WHERE device=%s
-                    ORDER BY `at` DESC, id DESC
-                    LIMIT 100
-                    """,
-                    (self.device,),
-                )
-
-                rows = cursor.fetchall()
-
-                activity = [
-                    dict(
-                        label=label,
-                        confidence=conf,
-                        status=OUTCOMES[result],
-                        at=at,
+                    cursor.execute(
+                        """
+                        SELECT label, COUNT(*)
+                        FROM public.sorting
+                        WHERE device=%s AND outcome='classified'
+                        GROUP BY label
+                        """,
+                        (self.device,),
                     )
-                    for label, conf, result, at in rows
-                ]
 
-                db.commit()
-                cursor.close()
+                    counts.update(dict(cursor.fetchall()))
 
-            except Exception:
-                db.rollback()
-                raise
-            finally:
-                db.close()
+                    cursor.execute(
+                        """
+                        SELECT label, confidence, outcome, created_at
+                        FROM public.sorting
+                        WHERE device=%s
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT 100
+                        """,
+                        (self.device,),
+                    )
 
-            # Full-bin alerts.
+                    rows = cursor.fetchall()
+                    activity = []
+
+                    for label, confidence, result, recorded_at in rows:
+                        status = (
+                            OUTCOMES.get(result)
+                            or LEGACY_OUTCOMES.get(result)
+                            or result
+                        )
+
+                        activity.append({
+                            "label": label,
+                            "confidence": confidence,
+                            "status": status,
+                            "at": (
+                                recorded_at.isoformat()
+                                if recorded_at else None
+                            ),
+                        })
+
             for label, reading in bins.items():
                 fill = reading["fill"]
 
@@ -478,13 +529,13 @@ class Station:
 
                     self.alerts.insert(
                         0,
-                        dict(
-                            id=secrets.token_hex(8),
-                            severity="warning",
-                            title=f"{label.capitalize()} bin full",
-                            detail=f"Measured fill is {fill}%.",
-                            at=stamp,
-                        ),
+                        {
+                            "id": secrets.token_hex(8),
+                            "severity": "warning",
+                            "title": f"{label.capitalize()} bin full",
+                            "detail": f"Measured fill is {fill}%.",
+                            "at": stamp,
+                        },
                     )
 
                 if fill < self.threshold:
@@ -492,65 +543,64 @@ class Station:
 
             self.alerts = self.alerts[:40]
 
-            self.snapshot = dict(
-                device_id=self.device,
-                updated_at=stamp,
-                counts=counts,
-                bins=bins,
-                activity=activity,
-                components=dict(
-                    camera=camera,
-                    gate=gate,
-                    sensors=(
+            self.snapshot = {
+                "device_id": self.device,
+                "updated_at": stamp,
+                "counts": counts,
+                "bins": bins,
+                "activity": activity,
+                "components": {
+                    "camera": camera,
+                    "sensors": (
                         "Sampling"
                         if all(
                             b["fill"] is not None
+                            and b["distance_cm"] is not None
                             for b in bins.values()
                         )
                         else "Check readings"
                     ),
-                ),
-                notifications=self.alerts.copy(),
-                scanning=self.scan_enabled,
-            )
+                },
+                "notifications": self.alerts.copy(),
+            }
 
         return {"ok": True}
 
     def telemetry(self):
+        """Return the latest dashboard data."""
+
         with self.lock:
             if self.snapshot is None:
                 return None
 
             result = self.snapshot.copy()
-            result["scanning"] = self.scan_enabled
 
             if self.frame:
                 frame = self.frame[0]
-                label = (
-                    frame["label"]
-                    if frame["label"] in MATERIALS
-                    else "unknown"
-                )
 
-                result["classification"] = dict(
-                    label=label,
-                    confidence=frame["confidence"],
-                    at=frame["at"],
-                    image_url=(
+                result["classification"] = {
+                    "label": frame["label"],
+                    "confidence": frame["confidence"],
+                    "accepted": frame["accepted"],
+                    "minimum_confidence": MIN_CLASSIFICATION_CONFIDENCE,
+                    "at": frame["at"],
+                    "image_url": (
                         f'/frames/latest.jpg?id={frame["id"]}'
                     ),
-                )
+                }
 
             return result
 
 
 class Handler(BaseHTTPRequestHandler):
+
     def setup(self):
         super().setup()
         self.connection.settimeout(10)
 
     def respond(self, code, body, content_type):
         self.send_response(code)
+
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -567,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Content-Type",
+                "Content-Type, Authorization",
             )
 
         self.end_headers()
@@ -586,7 +636,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != content_type:
             raise ValueError(f"Expected {content_type}.")
 
-        size = int(self.headers.get("Content-Length", "0"))
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("Invalid Content-Length.")
 
         if not 0 < size <= limit:
             raise ValueError(f"Body must be 1 to {limit} bytes.")
@@ -608,7 +661,6 @@ class Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(auth, expected)
 
     def valid_dashboard_origin(self):
-        """Only accept browser controls from this same server origin."""
         origin = self.headers.get("Origin")
         host = self.headers.get("Host", "")
 
@@ -627,6 +679,7 @@ class Handler(BaseHTTPRequestHandler):
                 and parsed.username is None
                 and parsed.password is None
             )
+
         except ValueError:
             return False
 
@@ -638,7 +691,6 @@ class Handler(BaseHTTPRequestHandler):
             "/api/telemetry",
             "/api/test/telemetry",
             "/api/control/capture",
-            "/api/control/scanning",
         )
 
         self.respond(
@@ -656,7 +708,10 @@ class Handler(BaseHTTPRequestHandler):
             file_path = ROOT / "dashboard" / filename
 
             if not file_path.is_file():
-                self.json(404, {"error": "Dashboard asset not found."})
+                self.json(
+                    404,
+                    {"error": "Dashboard asset not found."},
+                )
                 return
 
             self.respond(200, file_path.read_bytes(), mime)
@@ -668,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "model_loaded": station.model is not None,
                     "device_id": station.device,
-                    "scanning": station.command()["automatic"],
+                    "minimum_confidence": MIN_CLASSIFICATION_CONFIDENCE,
                 },
             )
 
@@ -684,7 +739,10 @@ class Handler(BaseHTTPRequestHandler):
 
         elif url.path == "/api/device/command":
             if not self.valid_device_token(station):
-                self.json(401, {"error": "Invalid device token."})
+                self.json(
+                    401,
+                    {"error": "Invalid device token."},
+                )
                 return
 
             self.json(
@@ -693,10 +751,8 @@ class Handler(BaseHTTPRequestHandler):
             )
 
         elif url.path == "/frames/latest.jpg":
-            # Get the requested image ID.
             frame_id = parse_qs(url.query).get("id", [None])[0]
 
-            # Validate the image ID.
             if (
                 not frame_id
                 or len(frame_id) != 24
@@ -708,22 +764,28 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(400, {"error": "Invalid frame ID."})
                 return
 
-            # Find the saved image in the dataset.
             image_path = (
                 DATASET_DIR / "unlabeled" / f"{frame_id}.jpg"
             )
 
             if not image_path.is_file():
-                self.json(404, {"error": "Saved frame not found."})
+                self.json(
+                    404,
+                    {"error": "Saved frame not found."},
+                )
                 return
 
             try:
-                image_data = image_path.read_bytes()
-                self.respond(200, image_data, "image/jpeg")
+                self.respond(
+                    200,
+                    image_path.read_bytes(),
+                    "image/jpeg",
+                )
+
             except OSError:
                 self.json(
                     500,
-                    {"error": "Unable to read saved frame."}
+                    {"error": "Unable to read saved frame."},
                 )
 
         else:
@@ -733,36 +795,44 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         station = self.server.station
 
-        # Device-only endpoints require the device token.
         if path in (
             "/api/device/classify",
             "/api/device/report",
         ):
             if not self.valid_device_token(station):
-                self.json(401, {"error": "Invalid device token."})
+                self.json(
+                    401,
+                    {"error": "Invalid device token."},
+                )
                 return
 
-        # Dashboard controls require a same-origin browser request.
-        if path in (
-            "/api/control/scanning",
-            "/api/control/capture",
-        ):
+        if path == "/api/control/capture":
             if not self.valid_dashboard_origin():
                 self.json(
                     403,
-                    {"error": "Same-origin dashboard request required."},
+                    {
+                        "error": (
+                            "Same-origin dashboard request required."
+                        )
+                    },
                 )
                 return
 
         try:
             if path == "/api/device/classify":
                 result = station.classify(
-                    self.body(524_288, "image/jpeg")
+                    self.body(
+                        MAX_IMAGE_BYTES,
+                        "image/jpeg",
+                    )
                 )
 
             elif path == "/api/device/report":
                 data = json.loads(
-                    self.body(32_768, "application/json")
+                    self.body(
+                        32768,
+                        "application/json",
+                    )
                 )
 
                 if not isinstance(data, dict):
@@ -773,24 +843,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/control/capture":
                 result = station.request_capture()
 
-            elif path == "/api/control/scanning":
-                data = json.loads(
-                    self.body(1_024, "application/json")
-                )
-
-                if not isinstance(data, dict):
-                    raise ValueError("Expected a JSON object.")
-
-                if "enabled" not in data or type(data["enabled"]) is not bool:
-                    raise ValueError(
-                        "The enabled field must be true or false."
-                    )
-
-                result = station.set_scanning(data["enabled"])
-
             elif path == "/api/test/telemetry":
                 data = json.loads(
-                    self.body(32_768, "application/json")
+                    self.body(
+                        32768,
+                        "application/json",
+                    )
                 )
 
                 if not isinstance(data, dict):
@@ -814,9 +872,28 @@ class Handler(BaseHTTPRequestHandler):
             self.json(400, {"error": str(error)})
             return
 
-        except mysql.connector.Error as error:
-            print(f"MySQL request error: {error}", flush=True)
-            self.json(503, {"error": "Database temporarily unavailable."})
+        except psycopg.Error as error:
+            print(
+                f"Supabase database request error: {error}",
+                flush=True,
+            )
+
+            self.json(
+                503,
+                {"error": "Database temporarily unavailable."},
+            )
+            return
+
+        except Exception as error:
+            print(
+                f"Unexpected request error: {error}",
+                flush=True,
+            )
+
+            self.json(
+                500,
+                {"error": "Internal server error."},
+            )
             return
 
         self.json(200, result)
@@ -825,22 +902,34 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
 
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("HOST", "0.0.0.0"),
+    )
+
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("PORT", "8000")),
+    )
+
     parser.add_argument(
         "--model",
         type=Path,
         default=ROOT / "model.json",
     )
+
     parser.add_argument(
         "--state-dir",
         type=Path,
         default=ROOT / "state",
     )
+
     parser.add_argument(
         "--device-id",
         default="esp32-s3-cam-01",
     )
+
     parser.add_argument(
         "--full",
         type=int,
@@ -848,10 +937,11 @@ def main():
         default=80,
         metavar="PERCENT",
     )
+
     parser.add_argument(
         "--allow-origin",
         default="",
-        help="Exact HTTPS Site origin for CORS, if needed.",
+        help="Exact HTTPS site origin, if needed.",
     )
 
     args = parser.parse_args()
@@ -867,10 +957,11 @@ def main():
         (args.host, args.port),
         Handler,
     ) as server:
+
         server.station = station
         server.allowed_origin = args.allow_origin
 
-        model = (
+        model_status = (
             "loaded"
             if station.model
             else "missing (image collection available)"
@@ -878,14 +969,17 @@ def main():
 
         print(
             f"SortCycle on http://{args.host}:{server.server_port}/ "
-            f"| model {model}",
+            f"| model {model_status} "
+            f"| minimum confidence "
+            f"{MIN_CLASSIFICATION_CONFIDENCE:.0%}",
             flush=True,
         )
 
         try:
             server.serve_forever()
+
         except KeyboardInterrupt:
-            pass
+            print("\nSortCycle server stopped.", flush=True)
 
 
 if __name__ == "__main__":
