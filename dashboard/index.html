@@ -1,31 +1,253 @@
-<!doctype html>
+﻿
+<!DOCTYPE html>
 <html lang="en">
-
-    <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f4f7f5">
-        <meta name="description" content="SmartWaste monitoring and commissioning dashboard for an ESP32-S3-CAM waste segregation system.">
-        <title>SmartWaste Â· Waste segregation dashboard</title>
-        <link rel="icon" href="icon.svg" type="image/svg+xml">
-        <link rel="stylesheet" href="style.css">
-        <script src="app.js" defer></script>
-    </head>
-
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f7f5">
+  <meta name="description" content="Live Paper and Plastic Waste Bin Monitoring Dashboard">
+  <title>SmartWaste | Bin Monitoring</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
 <body>
+  <aside class="sidebar">
+    <a class="brand" href="#">
+      <span class="brand-icon">♻</span>
+      <span>SmartWaste<small>BIN MONITORING SYSTEM</small></span>
+    </a>
 
-    <a class="skip" href="#content">Skip to content</a>
-    <aside class="sidebar"><a class="brand" href="#dashboard">
-        <span class="brand-icon" data-icon="recycle"></span>
-        <span>SmartWaste<small>WASTE SEGREGATION</small></span>
-    </a><nav aria-label="Workspace">
-        <div class="nav-heading">MONITORING</div>
-        <a href="#dashboard" data-page="dashboard"><i data-icon="grid"></i>Overview</a>
-        <a href="#activity" data-page="activity"><i data-icon="list"></i>Sorting activity</a>
-        <a href="#notifications" data-page="notifications"><i data-icon="bell"></i>Notifications<span id="badge" hidden></span></a>
-        <div class="nav-heading second">DEVICE TOOLS</div>
-        <a href="#wiring" data-page="wiring"><i data-icon="cpu"></i>Wiring & pins</a>
-        <a href="#checklist" data-page="checklist"><i data-icon="checklist"></i>Setup checklist</a>
-        <a href="#settings" data-page="settings"><i data-icon="settings"></i>Device settings</a>
-        <a href="#connection" data-page="connection"><i data-icon="terminal"></i>Connection test</a></nav>
-        <div class="side-foot"><i data-icon="cpu"></i><div><strong id="side-device">ESP32-S3-CAM</strong><small>Waste sorting station</small></div></div></aside>
-<div class="workspace"><header class="topbar"><button id="menu" class="icon-button" aria-label="Toggle navigation" aria-expanded="false" data-icon="menu"></button><span class="crumb">Workspace <span>/</span> <strong id="crumb">Overview</strong></span><div class="top-right"><span id="connection" class="pill mint"><b></b> Simulation mode</span><a class="icon-button" href="#notifications" aria-label="View notifications" data-icon="bell"></a></div></header><main id="content" tabindex="-1"></main><footer>SortCycle <span>Â·</span> IoT Waste Segregation Lab</footer></div><div id="toast" role="status"></div></body></html>
+    <nav>
+      <div class="nav-heading">MONITORING</div>
+      <a class="active" href="#overview">Overview</a>
+      <a href="#paper">Paper Bin</a>
+      <a href="#plastic">Plastic Bin</a>
+      <a href="#latest-readings">Latest Readings</a>
+      <a href="#history">Detected Waste History</a>
+
+      <div class="nav-heading second">DEVICE</div>
+      <a href="#sensors">Sensor Information</a>
+      <a href="#connection">Connection Status</a>
+    </nav>
+
+    <div class="side-foot">
+      <strong>ESP32-S3</strong>
+      <small>Ultrasonic monitoring device</small>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div>
+        <span class="crumb">SmartWaste / </span>
+        <strong>Bin Monitoring</strong>
+      </div>
+      <div id="connection" class="pill">Connecting...</div>
+    </header>
+
+    <main id="content">
+      <section class="page-heading" id="overview">
+        <div>
+          <p class="eyebrow">LIVE MONITORING</p>
+          <h1>Waste Bin Overview</h1>
+          <p>Monitor the fill levels of your paper and plastic bins.</p>
+        </div>
+        <div class="updated">
+          Last updated: <strong id="updated">Waiting for data...</strong>
+        </div>
+      </section>
+
+      <section class="summary-grid">
+        <article class="summary-card">
+          <span>Paper Bin Fill Level</span>
+          <strong id="paper-summary">--%</strong>
+          <small id="paper-status">Waiting for sensor</small>
+        </article>
+
+        <article class="summary-card">
+          <span>Plastic Bin Fill Level</span>
+          <strong id="plastic-summary">--%</strong>
+          <small id="plastic-status">Waiting for sensor</small>
+        </article>
+
+        <article class="summary-card">
+          <span>Sensor Connection</span>
+          <strong id="sensor-status">Checking...</strong>
+          <small>ESP32 ultrasonic sensors</small>
+        </article>
+      </section>
+
+      <section class="bin-grid">
+        <article class="bin-card paper-card" id="paper">
+          <div class="bin-heading">
+            <div>
+              <p class="eyebrow">PAPER WASTE</p>
+              <h2>Paper Bin</h2>
+            </div>
+            <span id="paper-badge" class="status">Waiting</span>
+          </div>
+
+          <div class="fill-number" id="paper-fill">--%</div>
+
+          <div class="progress-track">
+            <div id="paper-progress" class="progress-fill paper-fill"></div>
+          </div>
+
+          <div class="reading-row">
+            <span>Distance</span>
+            <strong id="paper-distance">-- cm</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Fill threshold</span>
+            <strong>80%</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Last reading</span>
+            <strong id="paper-time">--</strong>
+          </div>
+        </article>
+
+        <article class="bin-card plastic-card" id="plastic">
+          <div class="bin-heading">
+            <div>
+              <p class="eyebrow">PLASTIC WASTE</p>
+              <h2>Plastic Bin</h2>
+            </div>
+            <span id="plastic-badge" class="status">Waiting</span>
+          </div>
+
+          <div class="fill-number" id="plastic-fill">--%</div>
+
+          <div class="progress-track">
+            <div id="plastic-progress" class="progress-fill plastic-fill"></div>
+          </div>
+
+          <div class="reading-row">
+            <span>Distance</span>
+            <strong id="plastic-distance">-- cm</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Fill threshold</span>
+            <strong>80%</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Last reading</span>
+            <strong id="plastic-time">--</strong>
+          </div>
+        </article>
+      </section>
+
+      <section class="info-grid">
+        <article class="panel" id="sensors">
+          <h2>Sensor Information</h2>
+          <p>Two HC-SR04 ultrasonic sensors measure the distance between the sensor and the waste surface.</p>
+
+          <div class="reading-row">
+            <span>Paper sensor</span>
+            <strong>TRIG 41 / ECHO 42</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Plastic sensor</span>
+            <strong>TRIG 1 / ECHO 2</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Empty bin distance</span>
+            <strong>29 cm</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Full bin distance</span>
+            <strong>5 cm</strong>
+          </div>
+        </article>
+
+        <article class="panel" id="connection">
+          <h2>Connection Status</h2>
+
+          <div class="reading-row">
+            <span>Device ID</span>
+            <strong id="device-id">--</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Backend</span>
+            <strong id="backend-status">Checking...</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Database</span>
+            <strong id="database-status">Checking...</strong>
+          </div>
+
+          <div class="reading-row">
+            <span>Refresh interval</span>
+            <strong>3 seconds</strong>
+          </div>
+        </article>
+      </section>
+
+      <!-- LATEST LIVE READINGS -->
+      <section class="panel history-panel" id="latest-readings">
+        <h2>Latest Bin Readings</h2>
+        <p>Most recent sensor measurements received from the ESP32 device. Automatically updated every 3 seconds.</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Bin Type</th>
+                <th>Distance</th>
+                <th>Fill Level</th>
+                <th>Status</th>
+                <th>Recorded At</th>
+              </tr>
+            </thead>
+
+            <tbody id="latest-body">
+              <tr>
+                <td colspan="5">Waiting for sensor readings...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- INSERTION EVENT HISTORY -->
+      <section class="panel history-panel" id="history">
+        <h2>Detected Waste History</h2>
+        <p>Only confirmed waste insertion events are stored in this history.</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Bin Type</th>
+                <th>Record ID</th>
+                <th>Distance</th>
+                <th>Fill Level</th>
+                <th>Status</th>
+                <th>Recorded At</th>
+              </tr>
+            </thead>
+
+            <tbody id="history-body">
+              <tr>
+                <td colspan="6">Waiting for detected waste events...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <footer>SmartWaste · IoT-Based Smart Waste Bin Monitoring System</footer>
+  </div>
+</body>
+</html>

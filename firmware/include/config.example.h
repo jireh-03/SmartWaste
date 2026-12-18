@@ -9,7 +9,7 @@ constexpr char WIFI_PASSWORD[] = "YOUR_WIFI_PASSWORD";
 
 // Replace with your computer's LAN IP for local testing.
 // Replace with your deployed backend URL when using Render.
-#define SERVER_URL "http://YOUR_SERVER_IP:8000"
+#define SERVER_URL "http://127.0.0.1:8000"
 
 constexpr char DEVICE_ID[] = "esp32-s3-cam-01";
 constexpr char DEVICE_TOKEN[] = "YOUR_DEVICE_TOKEN";
@@ -47,10 +47,10 @@ constexpr int PLASTIC_TRIG = 1;
 constexpr int PLASTIC_ECHO = 2;
 
 // Initial bin distance settings
-constexpr float PAPER_EMPTY_CM = 50.0;
+constexpr float PAPER_EMPTY_CM = 29.0;
 constexpr float PAPER_FULL_CM = 5.0;
 
-constexpr float PLASTIC_EMPTY_CM = 50.0;
+constexpr float PLASTIC_EMPTY_CM = 29.0;
 constexpr float PLASTIC_FULL_CM = 5.0;
 
 // Classification and fill-level thresholds
